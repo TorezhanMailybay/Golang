@@ -9,14 +9,20 @@ type Status string
 
 const (
 	StatusPending    Status = "pending"
+	StatusQueued     Status = "queued"
 	StatusProcessing Status = "processing"
 	StatusCompleted  Status = "completed"
+	StatusFailed     Status = "failed"
 )
 
+// allowedTransitions is the single source of truth for the lifecycle.
+// queued -> pending exists only to roll back a submission when the queue is full.
 var allowedTransitions = map[Status][]Status{
-	StatusPending:    {StatusProcessing},
-	StatusProcessing: {StatusCompleted},
+	StatusPending:    {StatusQueued, StatusProcessing},
+	StatusQueued:     {StatusProcessing, StatusPending},
+	StatusProcessing: {StatusCompleted, StatusFailed},
 	StatusCompleted:  {},
+	StatusFailed:     {},
 }
 
 var (
@@ -37,6 +43,7 @@ type Task struct {
 	Input  int
 	Status Status
 	Result *Result
+	Error  string
 }
 
 func (s Status) CanTransitionTo(next Status) bool {
