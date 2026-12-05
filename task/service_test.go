@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"testing"
@@ -78,7 +79,7 @@ func TestProcess_Success(t *testing.T) {
 	s := newTestService()
 	created, _ := s.Create(12)
 
-	done, err := s.Process(created.ID)
+	done, err := s.Process(context.Background(), created.ID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -101,7 +102,7 @@ func TestProcess_Success(t *testing.T) {
 
 func TestProcess_NotFound(t *testing.T) {
 	s := newTestService()
-	_, err := s.Process(1)
+	_, err := s.Process(context.Background(), 1)
 	if !errors.Is(err, ErrNotFound) {
 		t.Errorf("err = %v, want ErrNotFound", err)
 	}
@@ -110,10 +111,10 @@ func TestProcess_NotFound(t *testing.T) {
 func TestProcess_InvalidTransition(t *testing.T) {
 	s := newTestService()
 	created, _ := s.Create(10)
-	if _, err := s.Process(created.ID); err != nil {
+	if _, err := s.Process(context.Background(), created.ID); err != nil {
 		t.Fatalf("first Process failed: %v", err)
 	}
-	_, err := s.Process(created.ID)
+	_, err := s.Process(context.Background(), created.ID)
 	if !errors.Is(err, ErrInvalidState) {
 		t.Errorf("err = %v, want ErrInvalidState", err)
 	}
@@ -139,7 +140,7 @@ func TestMultipleIndependentTasks(t *testing.T) {
 
 	// Process only the first and the last one.
 	for _, i := range []int{0, 2} {
-		if _, err := s.Process(ids[i]); err != nil {
+		if _, err := s.Process(context.Background(), ids[i]); err != nil {
 			t.Fatalf("Process: %v", err)
 		}
 	}
@@ -191,7 +192,7 @@ func TestNumberProcessor_Process(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := NumberProcessor{}.Process(tt.input)
+			got, err := NumberProcessor{}.Process(context.Background(), tt.input)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

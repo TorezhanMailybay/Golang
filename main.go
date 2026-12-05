@@ -1,191 +1,111 @@
 package main
 
 import (
-	"bufio"
+	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"sis/api"
 	"sis/task"
 )
 
-var stdin = bufio.NewReader(os.Stdin)
-
-func pause() {
-	fmt.Print("\n[Press Enter for the next step] ")
-	_, _ = stdin.ReadString('\n')
-	fmt.Println()
-}
-
-func step(title string, explanation ...string) {
-	fmt.Println("==================================================")
-	fmt.Println(title)
-	fmt.Println("==================================================")
-	for _, line := range explanation {
-		fmt.Println("  " + line)
-	}
-	fmt.Println()
-}
-
-func say(format string, args ...any) {
-	fmt.Printf("  >> "+format+"\n", args...)
-}
-
-func printStorage(svc *task.Service) {
-	fmt.Println("Storage now contains:")
-	tasks := svc.List()
-	if len(tasks) == 0 {
-		fmt.Println("  (empty)")
-		return
-	}
-	for _, t := range tasks {
-		if t.Result == nil {
-			fmt.Printf("  id=%d input=%-4d status=%-10s result=none\n", t.ID, t.Input, t.Status)
-		} else {
-			fmt.Printf("  id=%d input=%-4d status=%-10s result=%+v\n", t.ID, t.Input, t.Status, *t.Result)
-		}
-	}
-}
-
-// gatedProcessor makes the demo deterministic: every worker reports that it
-// started a task and then waits until main opens the gate.
-type gatedProcessor struct {
-	inner   task.Processor
-	started chan int
-	gate    chan struct{}
-}
-
-func (g gatedProcessor) Validate(input int) error { return g.inner.Validate(input) }
-
-func (g gatedProcessor) Process(input int) (task.Result, error) {
-	g.started <- input
-	<-g.gate
-	return g.inner.Process(input)
+type config struct {
+	addr            string
+	workers         int
+	queue           int
+	taskTimeout     time.Duration
+	submitWait      time.Duration
+	shutdownTimeout time.Duration
+	delay           time.Duration
 }
 
 func main() {
-	const workers, capacity = 3, 2
+	var cfg config
+	flag.StringVar(&cfg.addr, "addr", ":8080", "address to listen on")
+	flag.IntVar(&cfg.workers, "workers", 4, "number of worker goroutines (at least 2)")
+	flag.IntVar(&cfg.queue, "queue", 16, "task queue capacity")
+	flag.DurationVar(&cfg.taskTimeout, "task-timeout", 30*time.Second, "maximum processing time of one task (0 = no limit)")
+	flag.DurationVar(&cfg.submitWait, "submit-wait", 0, "how long POST /tasks waits for room in a full queue (0 = answer 503 at once)")
+	flag.DurationVar(&cfg.shutdownTimeout, "shutdown-timeout", 15*time.Second, "how long graceful shutdown may take")
+	flag.DurationVar(&cfg.delay, "delay", 0, "demo only: extra time every task takes, to watch the queue and shutdown")
+	flag.Parse()
 
-	gp := gatedProcessor{
-		inner:   task.NumberProcessor{},
-		started: make(chan int, 16),
-		gate:    make(chan struct{}),
+	if err := run(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
 	}
-	svc := task.NewService(task.NewMemoryStorage(), gp)
+}
 
-	step("STEP 0. Start the worker pool",
-		fmt.Sprintf("NewPool starts %d worker goroutines and a bounded queue (a buffered", workers),
-		fmt.Sprintf("channel of task IDs) with room for %d waiting tasks.", capacity),
-		"Workers sleep on the channel until a task ID arrives.")
-	pool, err := task.NewPool(svc, workers, capacity)
+func run(cfg config) error {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+
+	var proc task.Processor = task.NumberProcessor{}
+	if cfg.delay > 0 {
+		proc = slowProcessor{inner: proc, delay: cfg.delay}
+	}
+	svc := task.NewService(task.NewMemoryStorage(), proc)
+	pool, err := task.NewPool(svc, cfg.workers, cfg.queue, task.WithTaskTimeout(cfg.taskTimeout))
 	if err != nil {
-		fmt.Println("cannot start pool:", err)
-		return
+		return err
 	}
-	_, err = task.NewPool(svc, 1, capacity)
-	say("NewPool with 1 worker -> %v", err)
-	say("errors.Is(err, ErrInvalidConfig) = %v", errors.Is(err, task.ErrInvalidConfig))
-	pause()
+	srv := api.NewServer(cfg.addr, svc, pool, api.WithSubmitWait(cfg.submitWait), api.WithLogger(logger))
 
-	step("STEP 1. Create 6 tasks (nothing is processed yet)",
-		"Create validates the input and stores the task as 'pending'.")
-	inputs := []int{12, 97, 1_000_000, 1, 10_000_000, 415145, 360}
-	var ids []int
-	for _, n := range inputs {
-		t, err := svc.Create(n)
-		if err != nil {
-			fmt.Printf("Create(%d) -> REJECTED: %v\n", n, err)
-			continue
-		}
-		ids = append(ids, t.ID)
+	// Ctrl+C (or SIGTERM) starts the graceful shutdown.
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.ListenAndServe() }()
+	logger.Info("listening", "addr", cfg.addr, "workers", cfg.workers, "queue", cfg.queue,
+		"task_timeout", cfg.taskTimeout, "submit_wait", cfg.submitWait)
+
+	select {
+	case err := <-serveErr: // for example: the port is already in use
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
+		defer cancel()
+		_ = pool.Shutdown(shutdownCtx) // do not leave the workers running
+		return err
+	case <-sigCtx.Done():
+		stop() // a second Ctrl+C now kills the process immediately
 	}
-	printStorage(svc)
-	pause()
 
-	step("STEP 2. Submit three tasks: all three workers start at the same time",
-		"Submit marks the task 'queued' and puts its ID into the channel.",
-		"It returns immediately, it does not wait for the result.",
-		"Each idle worker takes one ID, moves the task to 'processing'",
-		"and runs it. The processor is gated, so all three stay busy.")
-	for _, id := range ids[:3] {
-		if err := pool.Submit(id); err != nil {
-			fmt.Println("Submit error:", err)
-		}
+	logger.Info("shutting down", "timeout", cfg.shutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("shutdown deadline expired, running tasks were canceled", "error", err)
+		return fmt.Errorf("shutdown: %w", err)
 	}
-	for i := 0; i < 3; i++ {
-		in := <-gp.started
-		say("a worker started processing input %d", in)
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
 	}
-	say("3 tasks are being processed AT THE SAME TIME (nobody finished yet)")
-	printStorage(svc)
-	pause()
+	logger.Info("stopped cleanly: all accepted tasks finished")
+	return nil
+}
 
-	step("STEP 3. Fill the queue",
-		fmt.Sprintf("All workers are busy, so the next tasks wait in the queue (capacity %d).", capacity))
-	for _, id := range ids[3:5] {
-		if err := pool.Submit(id); err != nil {
-			fmt.Println("Submit error:", err)
-		}
+// slowProcessor adds a delay before the real work. It is only for demos
+// (flag -delay) and respects cancellation like any good processor.
+type slowProcessor struct {
+	inner task.Processor
+	delay time.Duration
+}
+
+func (s slowProcessor) Validate(input int) error { return s.inner.Validate(input) }
+
+func (s slowProcessor) Process(ctx context.Context, input int) (task.Result, error) {
+	timer := time.NewTimer(s.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return task.Result{}, ctx.Err()
 	}
-	printStorage(svc)
-	pause()
-
-	step("STEP 4. Submit when the queue is full",
-		"Submit never blocks. It uses a non-blocking send: if the channel has",
-		"no room it returns ErrQueueFull and puts the task back to 'pending'.")
-	err = pool.Submit(ids[5])
-	fmt.Printf("Submit(%d) -> error: %v\n", ids[5], err)
-	say("errors.Is(err, ErrQueueFull) = %v", errors.Is(err, task.ErrQueueFull))
-	printStorage(svc)
-	say("the rejected task is 'pending' again, not stuck in 'queued'")
-	pause()
-
-	step("STEP 5. Invalid submissions",
-		"A task that is not 'pending' cannot be submitted again,",
-		"and an unknown ID is reported as not found.")
-	err = pool.Submit(ids[0])
-	fmt.Printf("Submit(%d) (processing) -> error: %v\n", ids[0], err)
-	say("errors.Is(err, ErrInvalidState) = %v", errors.Is(err, task.ErrInvalidState))
-	err = pool.Submit(999)
-	fmt.Printf("Submit(999) -> error: %v\n", err)
-	say("errors.Is(err, ErrNotFound) = %v", errors.Is(err, task.ErrNotFound))
-	pause()
-
-	step("STEP 6. Let the workers finish",
-		"Opening the gate lets the 3 running tasks complete. The workers then",
-		"take the 2 queued tasks from the channel. Workers are reused, one",
-		"goroutine processes many tasks one after another.")
-	close(gp.gate)
-	for i := 0; i < 2; i++ {
-		<-gp.started
-	}
-	say("the 2 queued tasks have left the queue, there is room again")
-	if err := pool.Submit(ids[5]); err != nil {
-		fmt.Println("Submit error:", err)
-	} else {
-		say("retry of Submit(%d) succeeded", ids[5])
-	}
-	pause()
-
-	step("STEP 7. Shutdown",
-		"Shutdown (1) sets 'stopped' and closes the queue channel under a lock,",
-		"so Submit can never send on a closed channel; (2) workers keep reading",
-		"until the channel is empty, so nothing accepted is lost;",
-		"(3) WaitGroup.Wait returns when every worker goroutine has exited.")
-	pool.Shutdown()
-	say("Shutdown returned: all workers have stopped")
-	printStorage(svc)
-	pause()
-
-	step("STEP 8. After shutdown",
-		"New submissions are rejected, and calling Shutdown again is a no-op.")
-	late, _ := svc.Create(50)
-	err = pool.Submit(late.ID)
-	fmt.Printf("Submit(%d) -> error: %v\n", late.ID, err)
-	say("errors.Is(err, ErrPoolStopped) = %v", errors.Is(err, task.ErrPoolStopped))
-	pool.Shutdown()
-	say("second Shutdown: no panic, no error")
-	printStorage(svc)
-	fmt.Println()
-	fmt.Println("Done.")
+	return s.inner.Process(ctx, input)
 }

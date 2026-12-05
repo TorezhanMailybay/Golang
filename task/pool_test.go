@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"sync"
@@ -25,10 +26,10 @@ func newGate() *gate {
 	return &gate{started: make(chan int, 64), release: make(chan struct{})}
 }
 
-func (g *gate) Process(in int) (Result, error) {
+func (g *gate) Process(ctx context.Context, in int) (Result, error) {
 	g.started <- in
 	<-g.release
-	return g.NumberProcessor.Process(in)
+	return g.NumberProcessor.Process(ctx, in)
 }
 
 func (g *gate) open() { g.once.Do(func() { close(g.release) }) }
@@ -40,7 +41,7 @@ type counting struct {
 	max atomic.Int32
 }
 
-func (c *counting) Process(in int) (Result, error) {
+func (c *counting) Process(ctx context.Context, in int) (Result, error) {
 	n := c.cur.Add(1)
 	defer c.cur.Add(-1)
 	for {
@@ -49,12 +50,12 @@ func (c *counting) Process(in int) (Result, error) {
 			break
 		}
 	}
-	return c.NumberProcessor.Process(in)
+	return c.NumberProcessor.Process(ctx, in)
 }
 
 type failing struct{ NumberProcessor }
 
-func (failing) Process(int) (Result, error) { return Result{}, errors.New("boom") }
+func (failing) Process(context.Context, int) (Result, error) { return Result{}, errors.New("boom") }
 
 func newPool(t *testing.T, proc Processor, workers, capacity int) (*Service, *Pool) {
 	t.Helper()
@@ -63,12 +64,12 @@ func newPool(t *testing.T, proc Processor, workers, capacity int) (*Service, *Po
 	if err != nil {
 		t.Fatalf("NewPool: %v", err)
 	}
+	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
 	if g, ok := proc.(*gate); ok {
-		// registered after the pool is built, so it runs first: workers are
-		// never left blocked on a gate when a test fails early.
+		// Cleanups run last-in-first-out, so this one runs BEFORE Shutdown:
+		// workers are never left blocked on a gate when a test fails early.
 		t.Cleanup(g.open)
 	}
-	t.Cleanup(p.Shutdown)
 	return svc, p
 }
 
@@ -106,7 +107,7 @@ func shutdownWithTimeout(t *testing.T, p *Pool) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
-		p.Shutdown()
+		_ = p.Shutdown(context.Background())
 		close(done)
 	}()
 	select {
@@ -118,7 +119,7 @@ func shutdownWithTimeout(t *testing.T, p *Pool) {
 
 func wantResult(t *testing.T, input int) Result {
 	t.Helper()
-	r, err := NumberProcessor{}.Process(input)
+	r, err := NumberProcessor{}.Process(context.Background(), input)
 	if err != nil {
 		t.Fatalf("reference result for %d: %v", input, err)
 	}
@@ -301,7 +302,7 @@ func TestPool_Submit_InvalidOperations(t *testing.T) {
 func TestPool_Submit_CompletedTask(t *testing.T) {
 	svc, p := newPool(t, NumberProcessor{}, 2, 4)
 	tk := mustCreate(t, svc, 12)
-	if _, err := svc.Process(tk.ID); err != nil { // finish it synchronously
+	if _, err := svc.Process(context.Background(), tk.ID); err != nil { // finish it synchronously
 		t.Fatalf("Process: %v", err)
 	}
 	if err := p.Submit(tk.ID); !errors.Is(err, ErrInvalidState) {
@@ -403,7 +404,7 @@ func TestPool_ShutdownWaitsForRunningTasks(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		p.Shutdown()
+		_ = p.Shutdown(context.Background())
 		close(done)
 	}()
 
@@ -452,7 +453,7 @@ func TestPool_ConcurrentSubmitAndShutdown(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		p.Shutdown()
+		_ = p.Shutdown(context.Background())
 	}()
 
 	close(start)
@@ -579,13 +580,13 @@ func TestPool_ProcessingFailure(t *testing.T) {
 func TestService_Process_FailureMarksFailed(t *testing.T) {
 	svc := NewService(NewMemoryStorage(), failing{})
 	tk := mustCreate(t, svc, 12)
-	if _, err := svc.Process(tk.ID); err == nil {
+	if _, err := svc.Process(context.Background(), tk.ID); err == nil {
 		t.Fatal("expected an error")
 	}
 	if got, _ := svc.Get(tk.ID); got.Status != StatusFailed {
 		t.Errorf("Status = %s, want %s", got.Status, StatusFailed)
 	}
-	if _, err := svc.Process(tk.ID); !errors.Is(err, ErrInvalidState) {
+	if _, err := svc.Process(context.Background(), tk.ID); !errors.Is(err, ErrInvalidState) {
 		t.Errorf("reprocessing a failed task: err = %v, want ErrInvalidState", err)
 	}
 }

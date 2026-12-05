@@ -1,6 +1,7 @@
 package task
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 )
@@ -9,7 +10,9 @@ const MaxInput = 1_000_000_000
 
 type Processor interface {
 	Validate(input int) error
-	Process(input int) (Result, error)
+	// Process must stop early and return ctx.Err() when ctx is canceled
+	// or its deadline expires.
+	Process(ctx context.Context, input int) (Result, error)
 }
 
 type NumberProcessor struct{}
@@ -21,11 +24,17 @@ func (NumberProcessor) Validate(input int) error {
 	return nil
 }
 
-func (p NumberProcessor) Process(input int) (Result, error) {
+func (p NumberProcessor) Process(ctx context.Context, input int) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	if err := p.Validate(input); err != nil {
 		return Result{}, err
 	}
-	factors := primeFactors(input)
+	factors, err := primeFactors(ctx, input)
+	if err != nil {
+		return Result{}, err
+	}
 	return Result{
 		IsPrime:  len(factors) == 1,
 		Factors:  factors,
@@ -34,9 +43,17 @@ func (p NumberProcessor) Process(input int) (Result, error) {
 	}, nil
 }
 
-func primeFactors(n int) []int {
+// cancelCheckEvery says how often (in loop steps) primeFactors looks at ctx.
+const cancelCheckEvery = 1 << 12
+
+func primeFactors(ctx context.Context, n int) ([]int, error) {
 	var factors []int
 	for d := 2; d*d <= n; d++ {
+		if d%cancelCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		for n%d == 0 {
 			factors = append(factors, d)
 			n /= d
@@ -45,7 +62,7 @@ func primeFactors(n int) []int {
 	if n > 1 {
 		factors = append(factors, n)
 	}
-	return factors
+	return factors, nil
 }
 
 func digitSum(n int) int {

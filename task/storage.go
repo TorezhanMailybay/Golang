@@ -15,6 +15,9 @@ type Storage interface {
 	// write this storage between the read and the write. If fn returns
 	// an error nothing is stored. fn must be fast and must not call the storage.
 	Modify(id int, fn func(t *Task) error) (Task, error)
+	// DeletePending removes a task that was never submitted (still pending).
+	// It exists so the API can undo Create when the queue rejects the task.
+	DeletePending(id int) error
 	List() []Task
 }
 
@@ -73,6 +76,20 @@ func (m *MemoryStorage) Modify(id int, fn func(t *Task) error) (Task, error) {
 	}
 	m.tasks[id] = work.Clone()
 	return work.Clone(), nil
+}
+
+func (m *MemoryStorage) DeletePending(id int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tasks[id]
+	if !ok {
+		return fmt.Errorf("task %d: %w", id, ErrNotFound)
+	}
+	if t.Status != StatusPending {
+		return fmt.Errorf("task %d is %s, only pending tasks can be deleted: %w", id, t.Status, ErrInvalidState)
+	}
+	delete(m.tasks, id)
+	return nil
 }
 
 func (m *MemoryStorage) List() []Task {
